@@ -38,7 +38,10 @@ the guard's own moving parts: the shape behind each wrapper word and keyword it 
 quotes, after a newline, and with the guard's own `git` or file read failing. Any row where
 the fix is quieter than the installed copy (block to warn, block or warn to pass) is a
 regression and a finding, even with zero past uses. A corpus replay cannot see it, because
-the shape has never been typed.
+the shape has never been typed. **Then add one sibling per piece the fix ADDED** (each new
+word match, skip, pick or trim, listed from the diff once the fix is written), built to make
+that piece fire where the installed copy was right; done when every added piece has its row.
+The findings give the siblings for what the fix aimed at; these rows cover what it brought in.
 
 **A test written to close an "X IS UNTESTED" finding is the single most likely place to
 write a vacuous one, and mutation is the only thing that sees it.** Measured on a real
