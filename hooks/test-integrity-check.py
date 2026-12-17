@@ -962,6 +962,138 @@ def _check_stylesheet_text(tree, src):
     return findings
 
 
+# A user's name looked for in the WHOLE page, which the site header prints for the signed-in user.
+# A test that looks for the signed-in user's name anywhere in a page passes on the header alone.
+_USERISH = re.compile(r"^(admin|user|lawyer|staff|owner|member|author|uploader|creator|"
+                      r"display_name|username|get_full_name|get_username|first_name|full_name)$")
+_IN_ASSERTS = {"assertIn", "assertContains"}
+
+
+def _mentions_user(node):
+    for n in ast.walk(node):
+        name = n.attr if isinstance(n, ast.Attribute) else n.id if isinstance(n, ast.Name) else None
+        if name and _USERISH.match(name):
+            return True
+    return False
+
+
+def _is_whole_page(node, page_names):
+    """The haystack is a response's whole body: `.content` (decoded or not), or a name assigned from one.
+    A call that narrows it (a slice, a helper over the body) is not."""
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "decode":
+        node = node.func.value
+    if isinstance(node, ast.Attribute) and node.attr in ("content", "text"):
+        return True
+    return isinstance(node, ast.Name) and node.id in page_names
+
+
+def _check_whole_page_user(tree):
+    """A user's name asserted present in the whole response body, where the site header already prints it."""
+    findings = []
+    for fn in ast.walk(tree):
+        if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test")):
+            continue
+        # A download (a CSV, a JSON body, a streamed file) has no site header around it.
+        body_src = ast.unparse(fn).lower()
+        if any(w in body_src for w in ("csv", ".json(", "streaming_content", "xlsx", "attachment")):
+            continue
+        page_names = set()
+        for a in ast.walk(fn):
+            if isinstance(a, ast.Assign) and _is_whole_page(a.value, set()):
+                page_names.update(t.id for t in a.targets if isinstance(t, ast.Name))
+        for c in ast.walk(fn):
+            needle = hay = None
+            if isinstance(c, ast.Call) and (_call_name(c.func) or "") in _IN_ASSERTS and len(c.args) >= 2:
+                needle, hay = (c.args[1], c.args[0]) if _call_name(c.func) == "assertContains" else c.args[:2]
+                if _call_name(c.func) == "assertContains":
+                    hay = ast.Attribute(value=hay, attr="content")   # assertContains reads the whole body
+            elif isinstance(c, ast.Compare) and len(c.ops) == 1 and isinstance(c.ops[0], ast.In):
+                needle, hay = c.left, c.comparators[0]
+            if needle is None or not _mentions_user(needle) or not _is_whole_page(hay, page_names):
+                continue
+            findings.append(
+                "WHOLE-PAGE USER NAME at line %d (%s): this looks for a user's name in the whole page, and "
+                "the site header prints the signed-in user on every page, so it passes with the field it "
+                "means blanked. Look inside the element the claim is about (cut the page at its id, or "
+                "parse it) and keep a case where the name is NOT the signed-in user."
+                % (c.lineno, fn.name))
+    return findings
+
+
+# Check H: a test that runs something, reads only what did NOT happen, and never looks at
+# another result the same run handed back. If the run never started, nothing happened either,
+# so the test passes: "refused" and "never ran" look the same to it. A result that is itself
+# the answer (`ok, why = allowed(u)`, then `assert not ok`) is a real check and stays quiet,
+# unless a name left unread is an exit code (_EXIT_NAME): a crashed run prints nothing, so
+# `code, out = run()` then only `assertFalse(out)` is the fault again. Only those names count,
+# so `out, err = run()` with only `assertFalse(out)` stays quiet like `ok, err`.
+_NEGATIVE_ASSERTS = frozenset({"assertFalse", "assertNotIn", "assertIsNone", "assertNotEqual",
+                               "assertNotRegex", "assertNotContains"})
+_EXIT_NAME = re.compile(r"(?:rc|ret|code|status|returncode|retcode|exitcode|exit_code|exit_status|"
+                        r"return_code|status_code)\d*\Z")
+
+
+def _negative_test(expr):
+    """True for `not x`, `a not in b`, `a != b`, `x is None`."""
+    if isinstance(expr, ast.UnaryOp):
+        return isinstance(expr.op, ast.Not)
+    if not isinstance(expr, ast.Compare):
+        return False
+    return all(isinstance(op, (ast.NotIn, ast.NotEq))
+               or (isinstance(op, ast.Is) and isinstance(right, ast.Constant) and right.value is None)
+               for op, right in zip(expr.ops, expr.comparators))
+
+
+def _answers(node, made):
+    """True when the check's whole subject is one returned name being False or None: the run
+    said no. `node` is an assert statement or an assertFalse/assertIsNone call."""
+    if isinstance(node, ast.Assert):
+        test = node.test
+        what = test.operand if isinstance(test, ast.UnaryOp) else (
+            test.left if isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.Is) else None)
+    else:
+        what = node.args[0] if node.args and _call_name(node.func) in ("assertFalse", "assertIsNone") else None
+    return isinstance(what, ast.Name) and what.id in made
+
+
+def _check_unread_result(tree):
+    findings = []
+    for fn in ast.walk(tree):
+        if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test")):
+            continue
+        checks = []                                    # (line, negative, node)
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Assert):
+                checks.append((n.lineno, _negative_test(n.test), n))
+            elif isinstance(n, ast.Call) and (_call_name(n.func) or "").startswith("assert"):
+                checks.append((n.lineno, _call_name(n.func) in _NEGATIVE_ASSERTS, n))
+        first = min((line for line, negative, _ in checks if negative), default=None)
+        if first is None:
+            continue
+        runs = [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and n.lineno < first
+                and isinstance(n.value, (ast.Call, ast.Await))]
+        if not runs:
+            continue
+        run = max(runs, key=lambda n: n.lineno)
+        after = [(negative, node) for line, negative, node in checks if line > run.lineno]
+        made = [n.id for n in ast.walk(run.targets[0])
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
+        read = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        unread = [m for m in made if m not in read and not m.startswith("_")]
+        exit_unread = any(_EXIT_NAME.match(m) for m in unread)
+        if not all(negative and (exit_unread or not _answers(node, made)) for negative, node in after):
+            continue
+        used = {n.id for _, node in after for n in ast.walk(node) if isinstance(n, ast.Name)}
+        if unread and used.intersection(made):
+            findings.append(
+                "UNREAD RESULT at line %d: %s runs something at line %d, then checks only what did "
+                "NOT happen, and never reads %s from that run. A run that crashed or never started "
+                "passes too. Assert first that it ran (its exit code, its request count, the "
+                "refusal's own words), or name the value with a leading _ if it cannot tell."
+                % (fn.lineno, fn.name, run.lineno, ", ".join(repr(u) for u in unread)))
+    return findings
+
+
 def analyze(path):
     """Return (status, findings) for one on-disk test file."""
     try:
@@ -987,6 +1119,8 @@ def analyze(path):
     findings.extend(_check_always_true(tree))
     findings.extend(_check_conditional_true(tree))
     findings.extend(_check_stylesheet_text(tree, src))
+    findings.extend(_check_whole_page_user(tree))
+    findings.extend(_check_unread_result(tree))
 
     guard_idx = None
     guard = None

@@ -54,8 +54,9 @@ Its scope is `git diff <the head the full round reviewed>..<the fix head>`, in p
 and a fix diff delivers only its fix. It asks two questions: did the fix close the finding at every site of its kind (the path
 list step 5a puts in the fix commit message), and did it break something that worked. A new
 finding in the fix's own lines is reported with its real-use line like any other, and step
-3a recommends deferring it when it is `RARE`, the goal still holds, and it is outside the
-protected class.
+3a recommends deferring it when, after its input was followed to the end and any worse effect
+graded into it (step 2b), it is `RARE`, the goal still holds, and it is outside the protected
+class.
 A fix that missed a sibling path did NOT close its
 finding, so that is never a rare new case.
 

@@ -4,17 +4,13 @@ One PR comment (`gh pr comment`) containing:
   total, fixed or declined count anywhere in the comment, is COUNTED from the saved
   findings by a command, never typed from memory.** Say the same number in chat only
   after that. A long session drifts.
-- `codex-reviewer`'s counts under the same three bands, named as `codex/<model>` with
-  the model read from its receipt, so a reader can see which family found what. If it
-  did not run, one line saying so and why, and which reviewer stood in, never silence.
-  When the user switched it off (exit 15) that line is exactly
-  `Codex review: off (CODEX_REVIEW=off)`.
-- Any finding two reviewers both reported, called out as convergent. A finding both
-  model families reported is the strongest signal the round produces.
+- Any finding two reviewers both reported, called out as convergent. Convergent
+  findings are the most likely to be real.
 - Every Critical/Blocker with its status: **Fixed** (name the regression test),
   **Declined** (state the reason), **Deferred** (a `RARE` finding outside the protected
-  class that leaves the goal holding, step 3a: give its `TODO.md` id and its likelihood
-  line), or **Open**. List the Deferred ones together under a `Deferred` heading.
+  class that leaves the goal holding, judged after its input was followed to the end, step
+  3a: give its `TODO.md` id, its likelihood line and its
+  `Same input, other effects:` line), or **Open**. List the Deferred ones together under a `Deferred` heading.
 - The reproduction command for each executed finding.
 - **A `Security scan:` line, on the head you are certifying**, from the same scan
   `/release` runs at A3b:
@@ -28,7 +24,8 @@ One PR comment (`gh pr comment`) containing:
 
 **Which value, and this is the part that is easy to get wrong.** `CLEAN` means a
 COMPLETED round: every Critical and Blocker was driven to Fixed, Declined or
-Deferred, and the full suite was re-run green. It is a certification, and `/release` treats it
+Deferred, and the touched tests were re-run green (the full suite too only when the user
+asked for it; the comment says which). It is a certification, and `/release` treats it
 as one.
 
 **CLEAN also means `/release`'s security scan gate will pass at this head.** Run it on

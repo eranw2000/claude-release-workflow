@@ -31,20 +31,27 @@ diff actually lives in.
         The state file is written before the first copy and after every copy,
         so a setup that fails halfway can still be cleaned up with `check`.
 
-    check --state <base>/state.json
+    check --state <base>/state.json --keep-to <folder>
         Reports every file in the real checkout whose status, content or
         staged content changed since setup (a reviewer's leftover). Ignored
         DIRECTORIES (.venv, node_modules) are watched for appearing or
-        vanishing only, not for changes inside. Then removes the copies, but
-        only paths inside the state file's own folder that git lists as a
-        detached worktree of the recorded repository AND whose git admin
-        folder holds the random token setup wrote there.
+        vanishing only, not for changes inside. Then copies every file each
+        reviewer WROTE OR CHANGED inside its copy (probe scripts, mutation
+        logs, an unrestored mutation; not what setup carried in, not
+        bytecode, not changes inside a carried `--with` folder) to
+        <folder>/<agent>/, printing a KEPT line per agent. `--keep-to` is
+        required and must lie outside the round's folder and the repository,
+        because removing a copy deletes everything in it. Then removes the
+        copies, but only paths inside the state file's own folder that git
+        lists as a detached worktree of the recorded repository AND whose git
+        admin folder holds the random token setup wrote there; a copy whose
+        files could not be kept is not removed.
         Then lists anything else left in the state file's folder (a reviewer
         that wrote OUTSIDE its copy) as STRAY lines.
         Exit 0 clean, 1 leftovers found, 4 the checkout is clean but strays
         were written beside the copies, 3 clean but a copy could not be
-        removed, 2 usage or git error. It never reverts or deletes anything: a
-        leftover or a stray is reported, not discarded.
+        removed, 2 usage or git error. It never reverts the real checkout or
+        deletes a leftover or a stray: those are reported, not discarded.
 """
 
 import argparse
@@ -142,6 +149,55 @@ def snapshot(repo, prefix=""):
     for sub in submodules(repo, blobs):
         snap.update(snapshot(repo / sub, f"{prefix}{sub}/"))
     return snap
+
+
+# Never kept from a copy: bytecode and tool caches the suite writes on every run.
+SKIP_PARTS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv",
+              "venv", "node_modules", ".git", ".DS_Store"}
+
+
+def skipped(rel):
+    parts = pathlib.PurePosixPath(rel.rstrip("/")).parts
+    return rel.endswith(".pyc") or any(p in SKIP_PARTS for p in parts)
+
+
+def contents(root):
+    """{path: content hash} for every changed, untracked or ignored entry under `root`;
+    an ignored folder is "dir" (its inside is not hashed)."""
+    root = pathlib.Path(root)
+    return {path: "dir" if desc == "ignored-dir" else file_hash(root / path)
+            for path, desc in snapshot(root).items()}
+
+
+def written(root, baseline):
+    """Files under the copy `root` that differ from `baseline` (its contents right after
+    setup), as sorted relative paths. A NEW ignored folder is walked; one that was there
+    after setup (a carried `--with` folder) is not. A baseline value of None means unknown
+    (a state file from before baselines were recorded): that path counts as carried."""
+    root, found = pathlib.Path(root), []
+    for rel, h in contents(root).items():
+        if skipped(rel):
+            continue
+        if h == "dir":
+            if rel in baseline:
+                continue
+            for p in sorted((root / rel).rglob("*")):
+                r = p.relative_to(root).as_posix()
+                if p.is_file() and not p.is_symlink() and not skipped(r):
+                    found.append(r)
+        elif h != "absent" and not (rel in baseline and baseline[rel] in (h, None)):
+            found.append(rel)
+    return sorted(found)
+
+
+def keep(root, files, dest):
+    """Copy each relative path in `files` from `root` to `dest`; returns the count."""
+    root, dest = pathlib.Path(root), pathlib.Path(dest)
+    for rel in files:
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / rel, target, follow_symlinks=False)
+    return len(files)
 
 
 def admin_dir(worktree):
@@ -259,6 +315,10 @@ def setup(args):
             make_copy(repo, base / agent, head, agent, state, save)
             for rel in carried:
                 carry(repo, base / agent, rel)
+            # What the copy holds before its reviewer starts, so `check` keeps only what
+            # the reviewer wrote.
+            state.setdefault("baseline", {})[agent] = contents(base / agent)
+            save()
     except Exception:
         print(f"state {state_path}")
         print(f"setup failed partway; remove what it made with: check --state {state_path}",
@@ -307,10 +367,38 @@ def check(args):
     for p in changed:
         print(f"LEFTOVER {p}: before={before.get(p, 'clean')} after={after.get(p, 'clean')}")
 
+    # Removing a copy deletes everything inside it, the reviewer's evidence included, so
+    # every file it wrote is copied out first, and a copy whose files cannot be kept stays.
+    keep_to = pathlib.Path(args.keep_to).resolve()
+    real = pathlib.Path(repo).resolve()
+    if keep_to in (base, real) or base in keep_to.parents or real in keep_to.parents:
+        raise RuntimeError(f"--keep-to {keep_to} is inside the round's folder or the "
+                           "repository; give a folder outside both")
+    unsafe = set()
+    baselines = state.get("baseline") or {}
+    for agent in state.get("agents") or [c["agent"] for c in state["copies"]]:
+        root = (base / agent).resolve()
+        if not root.is_dir():
+            continue
+        base_map = baselines.get(agent)
+        if base_map is None:  # an older state file: what setup carried counts as unknown
+            base_map = {p: ("dir" if d == "ignored-dir" else None)
+                        for p, d in state["snapshot"].items()}
+        try:
+            files = written(root, base_map)
+            n = keep(root, files, keep_to / agent)
+            print(f"KEPT {agent}: {n} file(s) the reviewer wrote"
+                  + (f", in {keep_to / agent}" if n else ""))
+        except (RuntimeError, OSError) as e:
+            unsafe.add(root)
+            print(f"NOT KEPT {agent}: {e}", file=sys.stderr)
+
     stuck = 0
     for copy in reversed(state["copies"]):  # submodule copies first
         path = pathlib.Path(copy["path"]).resolve()
         try:
+            if any(path == u or u in path.parents for u in unsafe):
+                raise RuntimeError(f"{path}: its files could not be kept, so it stays")
             if base not in path.parents:
                 raise RuntimeError(f"{path} is outside {base}; not a copy this setup made")
             if str(path) not in detached_worktrees(copy["repo"]):
@@ -361,6 +449,9 @@ def main(argv=None):
                    help="an ignored path the suite needs (repeatable)")
     c = sub.add_parser("check")
     c.add_argument("--state", required=True)
+    c.add_argument("--keep-to", required=True, metavar="DIR",
+                   help="folder that receives every file a reviewer wrote in its copy, "
+                        "outside the round's folder and the repository")
     args = ap.parse_args(argv)
     try:
         return setup(args) if args.cmd == "setup" else check(args)

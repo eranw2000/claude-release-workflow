@@ -14,7 +14,19 @@ Give them, in this order:
    grade by defect severity and cannot see who is waiting. A Critical in a checking
    script and a Critical in a shipped rule are not the same thing to the user.
 2b. **How likely each finding is in real use, and whether it blocks the goal.** Reviewers
-   grade how bad a case would be, never how often it happens. Read each finding's real-use
+   grade how bad a case would be, never how often it happens. **When a finding looks RARE or
+   harmless, follow the same input to the end of the real path before you write that tag or
+   recommend DEFER.** A finding names one effect of an input, and the same input can have a second, worse
+   one that the finder did not see. Run the path with that input, in a copy, list every output
+   it would write, print or send (files, totals, who receives what), and compare each with what
+   it should be. Step 4's side-effect guard holds here too: no production, live services or
+   real credentials, and read who would receive a message, never send it. Where the path cannot
+   run safely, or no code exists, trace it by reading and say so. When a step is what makes the
+   input safe, also run that step on the project's real values of the same kind, in each form
+   the data holds. If one output is wrong, tag and grade that worse effect as part of this
+   finding, and the protected class below applies to it. Give the result next to the finding in
+   one line, `Same input, other effects:`, naming each output and each form you compared, its
+   result, and which ones you read and did not run. Then read each finding's real-use
    line (step 2 asks every reviewer to open its failure scenario with one) and give it ONE tag:
    - `NORMAL`: happens in ordinary use of this feature.
    - `PLAUSIBLE`: evidence says a real user, input or deployment reaches it: real data near
