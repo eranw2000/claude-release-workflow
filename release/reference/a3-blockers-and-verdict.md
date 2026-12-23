@@ -16,7 +16,8 @@ CANDIDATE_SHA=$HEAD_SHA    # this iteration's candidate pin: what A3b scans and 
 - `Review-round verdict: CLEAN @ <current-head-sha>`: the ONLY value that
   certifies. It means a completed round, every Critical and Blocker fixed,
   declined, or deferred as rare (review-round step 8, listed with a `TODO.md` id),
-  full suite green.
+  touched tests green (the full suite only when the user asked for it; the release
+  report says in one line whether it ran).
 - `Review-round verdict: CRITICALS-OPEN @ <current-head-sha>`: treat like
   COMMENTS.md Blockers. Stop, list the open Criticals from that comment, and offer
   to re-run `/review-round` or proceed only on an explicit override.

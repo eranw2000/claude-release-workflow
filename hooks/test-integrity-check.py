@@ -74,6 +74,9 @@ def eligible(path):
     # `browser_*.py` under tests/ is a common name for a browser check.
     if base.startswith("browser_") and "tests" in path.split(os.sep):
         return True
+    # A page check kept beside a project is `browser_checks/check_*.py` (see OWN ROAD below).
+    if base.startswith("check_") and "browser_checks" in path.split(os.sep):
+        return True
     return (base.startswith("test_") or base[:-3].endswith("_test")
             or base in ("tests.py", "test.py"))
 
@@ -779,6 +782,45 @@ def _check_conditional_true(tree):
     return out
 
 
+# UNBOUNDED WAIT: a test about a database lock that sets no limit of its own
+# HANGS instead of failing when what it guards breaks.
+_LOCK_TAKEN_RE = re.compile(
+    r"pg_advisory_(?:xact_)?lock\s*\(|\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bLOCK\s+TABLE\b", re.I)
+_WAIT_BOUND_RE = re.compile(
+    r"lock_timeout|statement_timeout|idle_in_transaction_session_timeout|\bNOWAIT\b"
+    r"|SKIP\s+LOCKED|pg_try_advisory", re.I)
+
+
+def _check_unbounded_wait(tree):
+    """A test function that takes a blocking database lock in SQL it runs, with no limit in
+    that same function: no lock/statement timeout in its SQL, no NOWAIT or try-lock, and no
+    bounded thread wait (`join_workers`, `.join(n)`, `.wait(n)`). A limit kept in a helper
+    does not count, because the test must still fail if the helper loses it."""
+    out = []
+    for fn in ast.walk(tree):
+        if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test")):
+            continue
+        calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
+        sql = [n.value for c in calls if _call_name(c.func) == "execute" for a in c.args[:1]
+               for n in ast.walk(a) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+        if not any(_LOCK_TAKEN_RE.search(s) for s in sql):
+            continue
+        if any(_WAIT_BOUND_RE.search(s) for s in sql):
+            continue
+        if any(k.arg in ("nowait", "skip_locked") for c in calls for k in c.keywords):
+            continue
+        if any(_call_name(c.func) == "join_workers"
+               or (_call_name(c.func) in ("wait", "join") and (c.args or c.keywords)) for c in calls):
+            continue
+        out.append("UNBOUNDED WAIT at line %d: %s takes a database lock and sets no limit of its "
+                   "own, so if what it guards breaks (a try-lock made blocking, a timeout lost in a "
+                   "helper) the test HANGS instead of failing. Put the limit in this test: SET LOCAL "
+                   "lock_timeout on the connection that waits (or statement_timeout / "
+                   "idle_in_transaction_session_timeout on a raw one), and assert the exact error "
+                   "(SQLSTATE 55P03 for a lock timeout), not any OperationalError." % (fn.lineno, fn.name))
+    return out
+
+
 def _text_arg(call):
     """The literal text an assertContains/assertNotContains looks for, or None."""
     arg = call.args[1] if len(call.args) > 1 else next(
@@ -1094,6 +1136,123 @@ def _check_unread_result(tree):
     return findings
 
 
+# Check I: a TABLE of refusal cases (a loop calling subTest) that pins only the exception CLASS.
+# Every case is then satisfied by whichever refusal of that class fires first, so a case meant for
+# one check passes on another.
+_BUILTIN_RAISES = {"Exception", "BaseException", "ValueError", "TypeError", "KeyError",
+                   "IndexError", "RuntimeError", "OSError", "AttributeError", "AssertionError",
+                   "LookupError", "NotImplementedError", "ZeroDivisionError", "UnicodeError",
+                   "UnicodeDecodeError", "FileNotFoundError", "PermissionError", "SystemExit"}
+
+
+def _check_refusal_table(tree):
+    findings = []
+    for fn in ast.walk(tree):
+        if not (isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test")):
+            continue
+        for loop in (n for n in ast.walk(fn) if isinstance(n, (ast.For, ast.AsyncFor))):
+            if not any(isinstance(c, ast.Call) and _call_name(c.func) == "subTest"
+                       for c in ast.walk(loop)):
+                continue
+            for w in (n for n in ast.walk(loop) if isinstance(n, (ast.With, ast.AsyncWith))):
+                for item in w.items:
+                    c = item.context_expr
+                    if not (isinstance(c, ast.Call) and _call_name(c.func) == "assertRaises"
+                            and c.args and item.optional_vars is None):
+                        continue
+                    exc = _call_name(c.args[0])
+                    if exc and exc not in _BUILTIN_RAISES:
+                        findings.append(
+                            "REFUSAL TABLE at line %d: %s loops over cases and asserts only that "
+                            "%s is raised. Every case passes on whichever refusal of that class "
+                            "fires first, so a case meant for one check is satisfied by another "
+                            "(an earlier guard, a setup mistake). Assert each case's own reason "
+                            "(assertRaisesRegex, or `as cm` and read the message), and give each "
+                            "case its own hand break." % (w.lineno, fn.name, exc))
+    return findings
+
+
+# OWN ROAD: a test that reaches the product by its own road instead of the page's, so it is green
+# while the page is broken. Two shapes, each with an exact tell.
+#
+# OWN REQUEST: the test builds its own request to an endpoint, while a helper in the same class
+# sends that endpoint a field more. SCRIPT BY HAND: a browser check puts one of the app's own
+# scripts on a page that is already ready, so the page's real load order is never run.
+#
+# "own-road: <reason>" on a line of the test (or beside the call) says it is on purpose; a test
+# whose name holds the missing field is about that field and is quiet.
+_WRITE_VERBS = {"post", "put", "patch", "delete"}
+_OWN_ROAD_SAID = re.compile(r"own-road:\s*\S")
+_APP_SCRIPT = re.compile(
+    r"createElement\(\s*\\?['\"]script\\?['\"]\s*\)[^\n]{0,200}?\.src\s*=\s*\\?['\"`]([^'\"`\\\n]*static/[^'\"`\\\n]*)"
+    r"|add_script_tag\(\s*(?:url|path)\s*=[^)\n]*?([^'\")\s]*static/[^'\")\s]*)")
+
+
+def _request(call):
+    """(url name, verb, literal keys or None when the body cannot be read) of one test request
+    whose address is `reverse("name", ...)`, else None."""
+    if not (isinstance(call.func, ast.Attribute) and call.func.attr in _WRITE_VERBS and call.args):
+        return None
+    url = call.args[0]
+    if not (isinstance(url, ast.Call) and _call_name(url.func) == "reverse" and url.args
+            and isinstance(url.args[0], ast.Constant)):
+        return None
+    body = call.args[1] if len(call.args) > 1 else next(
+        (k.value for k in call.keywords if k.arg in ("data", "json")), None)
+    if isinstance(body, ast.Call) and _call_name(body.func) == "dumps" and body.args:
+        body = body.args[0]
+    if isinstance(body, ast.Dict):
+        keys = {k.value for k in body.keys if isinstance(k, ast.Constant)}
+    elif isinstance(body, ast.Call):
+        keys = set()  # a helper's answer: it names no field here
+    else:
+        return None
+    return url.args[0].value, call.func.attr, keys
+
+
+def _check_own_request(tree, src):
+    findings, lines = [], src.splitlines()
+    for cls in (n for n in ast.walk(tree) if isinstance(n, ast.ClassDef)):
+        helpers, tests = {}, []
+        for fn in (n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))):
+            for call in (n for n in ast.walk(fn) if isinstance(n, ast.Call)):
+                sent = _request(call)
+                if sent is None:
+                    continue
+                if fn.name.startswith("test"):
+                    tests.append((fn, call, sent))
+                elif sent[2]:
+                    helpers[sent[:2]] = (fn.name, sent[2])
+        for fn, call, (url, verb, keys) in tests:
+            helper, usual = helpers.get((url, verb), ("", set()))
+            missing = sorted(k for k in usual - keys if str(k) not in fn.name)
+            text = "\n".join(lines[fn.lineno - 1:getattr(fn, "end_lineno", call.lineno)])
+            if missing and not _OWN_ROAD_SAID.search(text):
+                findings.append(
+                    "OWN REQUEST at line %d: %s builds its own %s to %s without %s, which this "
+                    "class's %s sends. The page may send it too, and then the real save is not the "
+                    "one tested. Send it through %s, or read what the page sends; when it is left "
+                    "out on purpose, say so with a comment `own-road: <why>`."
+                    % (call.lineno, fn.name, verb.upper(), url, ", ".join(map(str, missing)),
+                       helper, helper))
+    return findings
+
+
+def _check_script_by_hand(src):
+    findings = []
+    for number, line in enumerate(src.splitlines(), 1):
+        found = _APP_SCRIPT.search(line)
+        if found and not _OWN_ROAD_SAID.search(line):
+            findings.append(
+                "SCRIPT BY HAND at line %d: this check loads the app's own %s onto a page that is "
+                "already ready. On the real page that script runs while the page is still loading, "
+                "so an order fault is invisible here. Open a page that carries the script itself "
+                "(switch the feature on for the local site), or serve the page with it through a "
+                "route; when neither is possible, say so with `own-road: <why>` on this line."
+                % (number, (found.group(1) or found.group(2)).rsplit("/", 1)[-1]))
+    return findings
+
+
 def analyze(path):
     """Return (status, findings) for one on-disk test file."""
     try:
@@ -1118,9 +1277,13 @@ def analyze(path):
     findings.extend(_check_render_name_request_only(tree))
     findings.extend(_check_always_true(tree))
     findings.extend(_check_conditional_true(tree))
+    findings.extend(_check_unbounded_wait(tree))
     findings.extend(_check_stylesheet_text(tree, src))
     findings.extend(_check_whole_page_user(tree))
     findings.extend(_check_unread_result(tree))
+    findings.extend(_check_refusal_table(tree))
+    findings.extend(_check_own_request(tree, src))
+    findings.extend(_check_script_by_hand(src))
 
     guard_idx = None
     guard = None

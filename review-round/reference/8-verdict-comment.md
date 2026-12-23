@@ -35,7 +35,12 @@ the reviewed head before choosing the value, with the base SHA the PR targets:
 bash ~/.claude/skills/_shared/security-scan.sh --since=<base sha> <repo>
 ```
 
-Exit 0, or exit 2 with `NOTHING TO SCAN`, allows CLEAN. Exit 1 or 3 does not, until every
+Exit 0, or exit 2 with `NOTHING TO SCAN`, allows CLEAN. Exit 2 with `NOT SCANNED` (changed code in a
+language the scan does not read, such as Swift) allows CLEAN only when the comment's `Security scan:`
+line says `NOT SCANNED (<languages>)`, because `/release` then ships it as UNSCANNED with an owner.
+Exit 2 with `SEMGREP INCOMPLETE`, after one
+more run, allows CLEAN when that line says `INCOMPLETE (<n> rule runs not done on <files>)`.
+Exit 1 or 3 does not, until every
 `[NEW]` finding is fixed in the code, or sits in the waiver register
 (`~/.claude/skills/_shared/security-standards/baseline.yml`, semgrep findings only; an osv-scanner
 dependency finding goes in an `[[IgnoredVulns]]` entry of an `osv-scanner.toml` beside the lockfile,

@@ -8,7 +8,9 @@ range from the base SHA pinned in step 0. Both prerequisites STOP the release on
 because a scan that ran on the wrong tree certifies the wrong commit:
 
 ```bash
-gh pr checkout <number> || { echo "STOP: checkout failed for PR <number>"; exit 1; }
+WT=$(git worktree list --porcelain | awk -v b="branch refs/heads/<headRefName>" '/^worktree /{w=substr($0,10)} $0==b{print w}')
+if [ -n "$WT" ]; then cd "$WT" || { echo "STOP: cannot enter the worktree $WT"; exit 1; }; fi
+[ -n "$WT" ] || gh pr checkout <number> || { echo "STOP: checkout failed for PR <number>"; exit 1; }
 HEAD_NOW=$(git rev-parse HEAD) || { echo "STOP: HEAD unreadable after checkout"; exit 1; }
 [ "$HEAD_NOW" = "$CANDIDATE_SHA" ] || { echo "STOP: candidate mismatch, HEAD=$HEAD_NOW pin=$CANDIDATE_SHA"; exit 1; }
 bash ~/.claude/skills/_shared/security-scan.sh --since="$BASE_SHA" "$(git rev-parse --show-toplevel)"
@@ -16,7 +18,10 @@ bash ~/.claude/skills/_shared/security-scan.sh --since="$BASE_SHA" "$(git rev-pa
 
 A failed checkout leaves the old `HEAD` in place, and the scan would then read a tree
 nobody is shipping while A4 merges a head nothing scanned. So the guard is `|| exit`, never
-an `echo`: an advisory line scrolls past and the run continues into the merge. Without
+an `echo`: an advisory line scrolls past and the run continues into the merge. When the
+PR branch is already checked out in a git worktree, `gh pr checkout` refuses ("already used
+by worktree"), so the block scans inside that worktree instead, and the HEAD check below
+still proves it is the pinned candidate. Without
 `gh`, substitute `git fetch origin <headRefName> && git checkout <headRefName>` and guard
 it the same way.
 
@@ -44,6 +49,14 @@ Four exit codes, and they mean four different things:
     or config-only release produces because no changed path matched a source name.
     Report it in the final report as `security scan: NOT APPLICABLE, no source file
     changed`, in those words. Never as clean, never as passed, never as a tick.
+  - **`NOT SCANNED`**, the scan's line for changed code in a language it does not read
+    (Swift, Kotlin, C, Rust and others; it lists the files). This is NEVER `NOT APPLICABLE`:
+    code did change. Report it as `shipped UNSCANNED`, exactly as the next case says, and run
+    `gitleaks git --log-opts="$BASE_SHA..$CANDIDATE_SHA"` for secrets, which reads any language.
+  - **`SEMGREP INCOMPLETE`**, rules that hit the time limit on the files it names (a busy machine or
+    a very big file). Run it once more. Still there: go on, and report it as `security scan:
+    INCOMPLETE, <n> rule run(s) not done on <files>`, never as clean. With exit 3 the gate below
+    still reads every finding it did print.
   - **A scanner is missing or failed.** Install the named tool and run it again. Shipping
     UNSCANNED is a waiver like any other and takes the register's shape: a one-line reason,
     a named owner and the date, written into the release notes as `shipped UNSCANNED:

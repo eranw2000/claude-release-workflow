@@ -63,7 +63,8 @@ SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # git global flags that consume the NEXT token as their value.
-GIT_GLOBAL_VALUE_FLAGS = {"-C", "-c", "--namespace", "--exec-path", "--work-tree", "--git-dir"}
+GIT_GLOBAL_VALUE_FLAGS = {"-C", "-c", "--namespace", "--exec-path", "--work-tree", "--git-dir",
+                          "--config-env", "--attr-source"}
 
 
 class UnparseableCommand(Exception):
