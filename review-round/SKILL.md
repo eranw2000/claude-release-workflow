@@ -35,6 +35,15 @@ Eight steps. Step 8 posts the verdict comment that `/release` gates on. It is ea
 drop because it comes after the work feels finished. It is not optional, and it cannot
 be inferred from a transcript later.
 
+**Round cap: at most TWO review rounds per branch.** Round 1
+reviews the branch; round 2, if it runs, reviews only the fix commit. After round 2, nothing
+outside the protected class (data loss, security or privacy, money, production or live
+services, credentials, killing or signalling processes, a silently wrong result a user could
+act on) gets another fix pass: each open finding becomes one TODO line, the verdict lists them,
+and the branch ships or goes to the user. A protected-class finding still open after round 2
+stops the branch and goes to the user as a decision, never into a third round on your own. Do
+not recommend a third round; the user can ask for one.
+
 ### 1. Scope
 
 Establish what is under review: `git diff "$BASE"...HEAD` for a branch,
@@ -136,11 +145,21 @@ Close a finding by deleting or narrowing where you can; name every added piece f
 
 Each fix gets a test that fails without the fix, proven by breaking the guard or by contrast, and the suite total must rise by exactly the tests added.
 
+**Size the proof first:** for an ordinary fix, the proof is the new test failing on the old code
+and passing on the new, and step 6 ends there. Only a risky fix (the protected class, listed
+under "Round cap" above) goes on to the reference file below.
+
 **Read `~/.claude/skills/review-round/reference/6-regression-tests.md` now, in full, and follow it. It is this step's full text; the line above is only a summary and is not enough to act on.**
 
 ### 7. Re-run
 
-Touched suites first, then the FULL suite. A subset of suites is not "green".
+Re-run the TOUCHED test files only. The FULL suite runs only when the user asks; say in the
+verdict comment whether it ran. **Run every
+one through the repo's own runner, the way it runs them** (for example `run_tests.py --filter
+<file>`), never through a script you wrote that sets its own import path or environment:
+such a script makes an import the runner cannot resolve look green.
+
+**Re-review of a fix commit: risky fixes only.** An ordinary fix gets no re-review and no question about one: its proof is the new test failing on the old code and passing on the new, and the branch gets ONE review, not one per fix. A risky fix (the protected class) keeps the re-review of that fix commit only: recommend it with its cost, and still ask.
 
 ### 8. Post the verdict comment
 

@@ -28,6 +28,11 @@ gh pr ready <number>            # a draft refuses to merge; this is not a silent
 gh pr merge <number> --squash --match-head-commit "$CANDIDATE_SHA"   # this iteration's number only; --merge per project convention
 ```
 
+**When the PR title carries a deploy-skip marker (`[skip render]`, `[render skip]`, `[skip ci]`,
+`[ci skip]`), pass the subject yourself:** `--subject "<the PR title> (#<number>)"`. A repo set to
+squash a one-commit PR under the COMMIT's title (GitHub's `squash_merge_commit_title`
+`COMMIT_OR_PR_TITLE`) otherwise drops the marker, and the deploy it was meant to skip runs.
+
 `--match-head-commit` makes GitHub refuse the merge when the PR head is no longer the commit
 this iteration pinned, scanned and checked. Without it, a push to the PR after A3 merges a
 head nothing here read. On that refusal, STOP: go back to A3 for this PR and run its whole

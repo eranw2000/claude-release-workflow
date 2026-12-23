@@ -67,6 +67,10 @@ pick_yaml_python () {
 YAML_PY=$(pick_yaml_python)
 
 SOURCE_RE='\.(py|js|jsx|ts|tsx|java|cs|go|rb|php)$'
+# Code this scan does NOT read. Naming these files keeps a change made only of them from being
+# reported as "no source file changed". Matched case-blind. This is about THIS scan, not about
+# semgrep's rules.
+UNREAD_RE='\.(swift|kt|kts|m|mm|c|h|cc|cpp|cxx|hpp|rs|scala|dart|lua|pl|r|ex|exs|erl|clj|fs|vb|groovy|ps1)$'
 MANIFEST_RE='(^|/)(requirements[^/]*\.txt|poetry\.lock|Pipfile\.lock|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|go\.mod|go\.sum|Gemfile\.lock|pom\.xml|composer\.lock|packages\.lock\.json)$'
 
 # BSD sed has no \x1b, so build the escape byte rather than writing it in the pattern.
@@ -137,6 +141,7 @@ fi
 
 SOURCE_FILES=()
 MANIFEST_FILES=()
+UNREAD_FILES=()
 while IFS= read -r -d '' f; do
   [ -n "$f" ] || continue
   [ -f "$f" ] || continue          # a rename staged as a delete plus an add
@@ -144,11 +149,25 @@ while IFS= read -r -d '' f; do
     SOURCE_FILES+=("$f")
   elif printf '%s' "$f" | grep -Eq "$MANIFEST_RE"; then
     MANIFEST_FILES+=("$f")
+  elif printf '%s' "$f" | grep -Eiq "$UNREAD_RE"; then
+    UNREAD_FILES+=("$f")
   fi
 done < "$TMP/changed"
 
 N_SOURCE=${#SOURCE_FILES[@]}
 N_MANIFEST=${#MANIFEST_FILES[@]}
+N_UNREAD=${#UNREAD_FILES[@]}
+
+# Changed code in a language this scan does not read: never "nothing to scan", never clean.
+report_unread () {
+  [ "$N_UNREAD" -gt 0 ] || return 0
+  local exts
+  exts=$(printf '%s\n' "${UNREAD_FILES[@]}" | sed -E 's/.*(\.[^./]+)$/\1/' | tr 'A-Z' 'a-z' | sort -u | tr '\n' ' ')
+  echo "  NOT SCANNED: $N_UNREAD changed code file(s) in a language this scan does not read (${exts% })."
+  echo "             Not a pass, and not 'no source file changed': ship it only as UNSCANNED, with an owner."
+  printf '    %s\n' "${UNREAD_FILES[@]:0:20}"
+  [ "$N_UNREAD" -le 20 ] || echo "    ... and $((N_UNREAD - 20)) more"
+}
 
 # ---------------------------------------------------------------- added-line map
 # A diff-scoped scan lists changed FILES and semgrep then reads each one END TO END, so
@@ -248,6 +267,11 @@ scan_untouched () {
 
 if [ "$N_SOURCE" -eq 0 ] && { [ "$N_MANIFEST" -eq 0 ] || [ "$SKIP_DEPS" -eq 1 ]; }; then
   scan_untouched
+  if [ "$N_UNREAD" -gt 0 ]; then
+    report_unread
+    echo "  VERDICT: incomplete. Something did not run, so this is not a clean result."
+    exit 2
+  fi
   echo "  NOTHING TO SCAN. This is not a pass. No path matched a source name."
   exit 2
 fi
@@ -263,9 +287,15 @@ if [ "$N_SOURCE" -gt 0 ]; then
   else
     SG_FAIL=0
     NBATCH=0
+    # Semgrep's own limits drop rules without failing: "Maximum time to spend running a rule on
+    # a single file in seconds ... Defaults to 5.0 s" and "Maximum number of rules that can time
+    # out on a file before the file is skipped ... Defaults to 3" (semgrep scan --help, 1.175.0).
+    # A dropped file still counts as scanned. So: more time, and any rule that still ran out of
+    # time makes the run INCOMPLETE below. The limit of 3 stays, as the bound on a busy machine.
+    SEMGREP_LIMITS=(--timeout "${SEMGREP_RULE_SECONDS:-30}" --timeout-threshold 3)
     if [ "$MODE" = "--all" ]; then
       # The whole repository IS the target, so let semgrep walk what git tracks.
-      semgrep --config "$SEMGREP_CONFIG" --metrics=off --quiet --error --json \
+      semgrep --config "$SEMGREP_CONFIG" "${SEMGREP_LIMITS[@]}" --metrics=off --quiet --error --json \
         . > "$TMP/semgrep.0.json" 2>"$TMP/semgrep.err"
       SG=$?
       [ "$SG" -le 1 ] || SG_FAIL=$SG
@@ -276,7 +306,7 @@ if [ "$N_SOURCE" -gt 0 ]; then
       i=0
       while [ "$i" -lt "$N_SOURCE" ]; do
         BATCH_FILES=("${SOURCE_FILES[@]:$i:$BATCH}")
-        semgrep --config "$SEMGREP_CONFIG" --metrics=off --quiet --error --json \
+        semgrep --config "$SEMGREP_CONFIG" "${SEMGREP_LIMITS[@]}" --metrics=off --quiet --error --json \
           "${BATCH_FILES[@]}" > "$TMP/semgrep.$NBATCH.json" 2>>"$TMP/semgrep.err"
         SG=$?
         [ "$SG" -le 1 ] || SG_FAIL=$SG
@@ -308,7 +338,7 @@ if added_path and os.path.exists(added_path) and os.path.getsize(added_path) > 0
     except Exception:
         added, added_known = {}, False
 
-results, scanned = [], set()
+results, scanned, errors = [], set(), []
 for i in range(nbatch):
     p = os.path.join(tmp, f"semgrep.{i}.json")
     try:
@@ -317,6 +347,7 @@ for i in range(nbatch):
         print("PARSE_FAIL")
         raise SystemExit(0)
     results.extend(d.get("results", []))
+    errors.extend(d.get("errors") or [])
     scanned.update(d.get("paths", {}).get("scanned", []))
 
 # ---- waiver register. Failing to read it must never look like nothing was waived.
@@ -465,8 +496,29 @@ n_new = tags.count("NEW")
 n_old = tags.count("PRE-EXISTING")
 n_unknown = tags.count("UNKNOWN")
 
+
+
+def kind(err):
+    """Semgrep writes an error's type as a string, or as a list whose first item is the name."""
+    t = err.get("type")
+    return str(t[0] if isinstance(t, list) and t else t)
+
+
+# A rule that ran out of time or memory did not look at that file. Anything else semgrep
+# reports (a file it could only partly parse) is counted in a note, never dropped in silence.
+not_run = [e for e in errors if "timeout" in kind(e).lower() or "memory" in kind(e).lower()]
+other = len(errors) - len(not_run)
+
 print(f"COUNT {len(kept)} SCANNED {len(scanned)} SUPPRESSED {suppressed} "
-      f"NEW {n_new} PREEXISTING {n_old} UNKNOWN {n_unknown}")
+      f"NEW {n_new} PREEXISTING {n_old} UNKNOWN {n_unknown} NOTRUN {len(not_run)}")
+by_file = {}
+for e in not_run:
+    by_file.setdefault(e.get("path") or "?", set()).add(
+        str(e.get("rule_id") or "?").split(".")[-1])
+for path, rules in sorted(by_file.items()):
+    print(f"  ! NOT RUN on {path}: {', '.join(sorted(rules))}")
+if other:
+    print(f"  ! semgrep reported {other} other problem(s), such as a file it could only partly parse.")
 for n in notes:
     print(f"  ! {n}")
 for r, tag in list(zip(kept, tags))[:20]:
@@ -492,6 +544,7 @@ PY
             N_NEW=$(echo "$HEAD_LINE" | awk '{print $8}')
             N_OLD=$(echo "$HEAD_LINE" | awk '{print $10}')
             N_UNK=$(echo "$HEAD_LINE" | awk '{print $12}')
+            N_NOTRUN=$(echo "$HEAD_LINE" | awk '{print $14}')
             if [ "$COUNT" -gt 0 ]; then
               echo "  semgrep: $COUNT finding(s) over $SCANNED file(s) scanned$SUP_NOTE"
               # Say which of them this change actually introduced. A diff-scoped scan reads
@@ -508,8 +561,15 @@ PY
                 echo "  origin: $N_NEW on lines this change adds, $N_OLD pre-existing."
               fi
               FINDINGS=1
-            else
+            elif [ "${N_NOTRUN:-0}" -eq 0 ]; then
               echo "  semgrep: clean over $SCANNED file(s) scanned ($SEMGREP_CONFIG)$SUP_NOTE"
+            fi
+            if [ "${N_NOTRUN:-0}" -gt 0 ]; then
+              echo "  SEMGREP INCOMPLETE: $N_NOTRUN rule run(s) hit the time or memory limit on the files named"
+              echo "    below. After 3 slow rules semgrep skips the rest of its rules on that file, so"
+              echo "    those files are only partly checked. Run it again when the machine is less busy, or"
+              echo "    with SEMGREP_RULE_SECONDS=300 in front of the command."
+              COULD_NOT=1
             fi
             tail -n +2 "$TMP/semgrep.txt"
           fi
@@ -549,6 +609,10 @@ if [ "$N_MANIFEST" -gt 0 ] && [ "$SKIP_DEPS" -eq 0 ]; then
 fi
 
 scan_untouched
+if [ "$N_UNREAD" -gt 0 ]; then
+  report_unread
+  COULD_NOT=1
+fi
 
 # ----------------------------------------------------------------------------- verdict
 # Findings and incomplete are independent facts. A run that found something AND failed to

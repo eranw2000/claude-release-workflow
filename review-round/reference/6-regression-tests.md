@@ -1,12 +1,27 @@
+**Scope: this file is for risky fixes only** (data loss, security or
+privacy, money, production or live services, credentials, killing or signalling processes, a
+silently wrong result a user could act on). An ordinary fix is proven by its test failing on the
+old code and passing on the new, and none of the rules below apply to it.
+
 **First: a test that replaces one a finding called vacuous or untested, or that guards a
 bound, gets the four numbered steps under "So when a finding says something is untested"
 below, BEFORE it is written.** They sit far down this file, so a partial read misses them.
 
 **A fix that reads real-world text (a filing, a document, a log, a page) runs once on a real sample before the verdict, and you read what it returned.** A test on a sentence written for it passes on the shape you already had in mind.
 
+**A finding's example input goes into the test byte for byte.** If the fix does not pass it, say so to the user; never swap in a nearby input the fix does pass, which agrees with the fix by construction.
+
+**A row or object the fixed code reads that the app itself writes is built THROUGH that writer in at least one case** (the function that writes the row, the endpoint, the factory), never only by hand: a hand-built row can be a shape the writer never makes, and the fix then passes on it.
+
+**An EVENT the fix reacts to (a notification, a callback, an OS state change, a timer firing) is produced by its REAL source in at least one test, never only emitted by the test itself:** a test that changes the state and posts the event in the order the fix expects passes on exactly the order the author had in mind, and cannot see the real source doing it another way. If the real source cannot be driven, say so in the test and the commit.
+
 Prove each new test by mutation (break the guard, confirm exactly that test fails,
 restore by re-applying the code, never `git checkout`) or by contrast (the same
-input with the gate un-armed produces the opposite outcome). A test with several
+input with the gate un-armed produces the opposite outcome). Before running the breaks, write down
+every test each break should turn red, and count any of them that stays green as a failure, so a
+vacuous test cannot hide behind a red sibling. Take the list of breaks from the diff since the ref
+the fix starts from: a list chosen from memory is the author's own view of the change.
+A test with several
 assertions is proven PER ASSERTION: one red assertion proves nothing about its neighbour,
 because the first assertion to fail can carry every revert. Confirm the printed
 suite total increased by exactly the number of tests added. Never add tests via
@@ -32,16 +47,35 @@ derive from your fix: other punctuation, case, subject (we / a company / "export
 question versus a statement, a two-word name for a code. Put the siblings in the test. Each
 sibling that changes verdict is a finding before the reviewer sees the fix.
 
-**When that rule is a GUARD (a hook that blocks or warns), run the same siblings through the
-INSTALLED copy and the fixed copy, side by side, before re-review.** Add siblings built from
+**When that rule is a GUARD (a hook that blocks or warns, or any code that REFUSES input it
+cannot read, such as an argument parser), run the same siblings through the INSTALLED copy
+(on an unmerged branch: the commit the review read) and the fixed copy, side by side, before
+re-review.** Add siblings built from
 the guard's own moving parts: the shape behind each wrapper word and keyword it reads, inside
 quotes, after a newline, and with the guard's own `git` or file read failing. Any row where
-the fix is quieter than the installed copy (block to warn, block or warn to pass) is a
+the fix is quieter than the installed copy (block to warn, block or warn to pass, refuse to
+accept) is a
 regression and a finding, even with zero past uses. A corpus replay cannot see it, because
 the shape has never been typed. **Then add one sibling per piece the fix ADDED** (each new
 word match, skip, pick or trim, listed from the diff once the fix is written), built to make
 that piece fire where the installed copy was right; done when every added piece has its row.
 The findings give the siblings for what the fix aimed at; these rows cover what it brought in.
+
+**A fix that changes how code TRANSFORMS text (a reader, a normaliser, a cleaner, a splitter: anything
+that removes, joins or replaces characters before a rule or a detector reads them) gets the same
+side-by-side run, and its first siblings are the INVERSE of the finding: inputs of the same textual
+shape where the OLD output was right** (the character the finding says glues two values, placed inside
+ONE value). List them before writing the fix and keep a test for each that passes on the old code and
+on the fix. When the same text needs the old output in one case and the new output in the other, the
+fix is a design choice for the user, not a patch. Done when every shape the old transform got right
+has a test, or the choice has gone to the user.
+
+**A fix that WIDENS what an input is matched to (a fallback lookup, an alias table, a normaliser
+that maps a new spelling onto an existing key) first lists, by command, every input that reaches
+each target.** When several inputs reach ONE target (many to one), the fix's tests include two
+inputs that share a target and must stay apart, and assert that each gets only its own answer. A
+test made only of one-to-one inputs passes on the bug. Done when each many-to-one target has such
+a test, or the plan says why the inputs may merge.
 
 **A test written to close an "X IS UNTESTED" finding is the single most likely place to
 write a vacuous one, and mutation is the only thing that sees it.** Measured on a real
@@ -76,6 +110,11 @@ right rule and the wrong one agree by arithmetic.
    the product DERIVES (a slug from a name, a code from a format) comes from the product's
    own function, never typed short by hand**: the made-up value is the one input that
    cannot reach a length, width or wrap failure.
+   **A fix that CHANGES an existing test's expected or start value is the same trigger**: the
+   new value must differ from every wrong outcome's value in that fixture (a sibling count, the
+   old answer, a literal), and the break that proves it REPLACES the value rather than deleting
+   the feature. Write the list as a `Distinct:` line in the fix commit. Done when every changed
+   value has its wrong outcomes listed with their values.
 3. **Put that list in the test's own docstring**, with the answer each rule would give, so
    a later reader can re-run the check by reading.
 4. **Mutate to each wrong rule in turn**, not only to "the rule deleted", and confirm the

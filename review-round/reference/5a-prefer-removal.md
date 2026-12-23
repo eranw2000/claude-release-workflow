@@ -20,11 +20,29 @@ reasoning from this one case. A value the batch merely carries (an old id, a nam
 path) proves nothing unless nothing else can hold that value now. If you cannot show that,
 leave the refusal in place: a stuck change costs a retry, a wrong pass destroys data.
 
+**The same holds whenever the FIX makes an action fire in more cases, however the finding is
+worded** ("a session keeps billing", "a file is left behind"): a release, a stop, a delete or a
+send that today fires only on proof the thing is this caller's own. Before writing it, name what
+the action acts on: this item, this user's record, or everyone's. When that is wider than the
+caller's own, the new trigger may fire only on evidence that what it acts on is the caller's.
+"It may be ours" is not that evidence, and neither is "the newest one wins anyway". Without such
+evidence, keep the gate, state what the gap costs, and propose the id that would make the action
+the caller's own. A comment beside the gate that states its rule IS the rule: quote it in the
+fix, or leave the gate alone. Done when the fix commit names what the action acts on and the
+evidence each new trigger fires on.
+
 **When a finding names a MECHANISM, the fix closes the mechanism, not the line.** A
 mechanism is how a bad result reaches its consumer: "an error lets the caller walk on", "a
 cache in another process holds the old value". Before committing, list every path by which
 the changed function can reach that consumer: each return, an exception from EVERY call the
 fix adds, and every write on each of those paths. Put the list in the fix commit message.
+
+**When a fix RECOMPUTES a result (a count, a status, a total), the list also names every way the
+function can finish WITHOUT the recompute.** Listing the writers is not enough: a recompute placed
+under a condition (`if filled:`), or below an early return (`if not gaps: return`), leaves the
+old value standing in exactly the cases the condition skips. For each such branch, say why the
+result must not change there, or move the recompute out of it; name the test that takes the
+branch.
 
 **When a fix ADDS an early exit at an entry point (a raise, a refusal, a return at the top of a
 command, a route or a handler), list every EXISTING handler below it on the same path before
@@ -34,6 +52,29 @@ the trigger the new exit catches still reaches it, and run one test of it THROUG
 with that trigger present: a test that calls the inner function directly passes with the handler
 dead. A handler the new exit makes unreachable is kept reachable (record first, then raise) or
 named as dead in the commit message, never left silent.
+
+**When a fix DELETES code as unreachable (a branch, a handler, a helper, a table row), the
+"unreachable" is a claim, so run it before committing.** List the inputs that reach the deleted
+code's guard, empty and missing ones first (an empty list, None, a missing key, zero rows). Run
+each through the entry point on the old code and on the new one, and compare the outcomes. A
+changed outcome is a bug the deletion made: keep the code, or answer that input before it. Put
+the inputs and both outcomes in the fix commit message; an invariant written in a docstring is not
+that list. **The inputs are the VALUES the guard tests, so follow each value back to every
+function that BUILDS it, never only the callers of the function holding the guard**: a guard on
+"the message's first line" is reached by every function that builds the top of that message, not
+only by the callers' own first lines. A reviewer's "no real caller reaches it" is the same claim and gets the same
+list before anyone deletes on it.
+
+**The same holds when a fix deletes a mechanism because a NEW one replaces it** (a reader
+swapped for a full listing, a parser for a library call, a check moved to another layer). The
+old code's FAILURES were part of its job, including the ones it gave as a side effect: list every
+red, refusal or error it could produce, and for each one run the input that caused it through the
+old code and the new code. A failure the new code no longer gives is a lost check: keep it beside
+the new mechanism, or name it as dropped in the commit message for the user to accept.
+**For code that reads outside text into a value (a parser, a date or number reader, a format, a
+normaliser), the list of the old code's refusals comes from a run, not from memory:** run real
+inputs, and small changes of each, through the old code and the new. Put every input the new code
+newly accepts or reads differently in the commit message, with why it is safe.
 
 **When a fix changes WHAT a guard trusts, list every PRODUCER of the trusted value too.** A
 fix that switches the evidence a check accepts ("only a state written as a two-letter code"),
@@ -86,6 +127,17 @@ sits right before the first irreversible step"), write each invariant as ONE che
 in the code, and only then close the findings through those checks. Put the invariants in the
 fix commit message and in the fix-commit review's prompt, so the reviewer attacks the rules
 rather than the patches.
+
+**When a fix changes WHICH ROWS a rule works on (a set, a group, a window), name what the rule
+that USES the set assumes about it, and list the real states that break that assumption, before
+committing.** "The two rows left unmatched belong together" assumes the set is complete; "the
+newest" assumes nothing older matters. For each assumption, list the producer states that can
+falsify it (a later read that drops a row, a blank field, a renamed or re-keyed row, a rerun of the
+same slot), run each through the entry point, and where one breaks it, prefer removing the rule's
+dependence on the assumption over choosing yet another set. **A lookup the fix ADDS inherits the
+bounds of the function it sits in:** in a function that answers "as of" a moment, a user or a
+scope, the new query carries the same cutoff, and it groups by the same key the stored rows are
+told apart by (the literal name, not a cleaned-up one), or the commit says why not.
 
 **When a finding names a CLASS rather than a line** ("an offer can act after something
 invalidates it during the await"), the reviewer's example is ONE member, and the fix is not

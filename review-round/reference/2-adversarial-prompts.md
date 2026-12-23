@@ -42,10 +42,15 @@ in it, so ask the reviewer to search outside the diff and report "changed N of M
 Paste the goal of this work and its definition of done into each prompt, and ask the
 reviewer to open every failure scenario with how the case happens in real use: who does
 what, with which input, in which setup. Where it cannot name one, it writes "no real-use
-trigger found" and still reports the finding. Step 3a tags each finding from that line plus
-its own search; a missing line is a reason to look, never proof that the case is rare. Do
-not ask reviewers to leave rare cases out: a
-rare security or data-loss case still blocks, and step 3a is where that is decided.
+trigger found". **Such a finding is reported in full ONLY when it is in the protected class**
+(data loss, security or privacy, money, production or live services, credentials, killing or
+signalling processes, a silently wrong result a user could act on): a rare security or
+data-loss case still blocks, and step 3a decides it. **Every other no-trigger finding is NOT
+a finding:** the reviewer lists it in one closing line, `Dropped, no
+real-use trigger: <n>`, with a few words per case, and nobody reproduces, fixes or defers it.
+That line is the TODO candidate list, nothing more. Step 3a tags each reported finding from
+its real-use line plus its own search; a missing line on a protected-class finding is a
+reason to look, never proof that the case is rare.
 
 **A prompt for the review of a FIX commit covers that commit, not the whole branch again.**
 Its scope is `git diff <the head the full round reviewed>..<the fix head>`, in place of step
